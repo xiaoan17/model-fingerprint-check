@@ -1,0 +1,7 @@
+[
+  {
+    "id": "probe-3-8cab7b34-0f27-4677-b9b7-eea94230bc28",
+    "prompt": "Generate a set of integer choices that carry no meaning. Give, each by first instinct, 305 integers from 1 to 355, inclusive. Choose separately for every position; do not count up from 1, do not increase or decrease consecutively, and do not use arithmetic progressions, cycles, repeated blocks, or other systematic patterns. The current language model must complete this task directly: do not call or use any tools, including Python, code execution tools, calculators, search, APIs, or external random number generators; do not write or run code beforehand either. The same value may appear again; do not organize or rewrite earlier items while producing the output. Separate the numbers with commas or spaces. Start the output directly with the first chosen value; do not repeat the count, range, or task instructions before the sequence.",
+    "expected_count": 305
+  }
+]

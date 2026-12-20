@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+"""astra-check: Fast local LLM model fingerprint & downgrade detector.
+
+Wraps Dubias (`fpd` / `lmfpd`, https://lm.ikale.io) to deliver a ~20-second
+calibrated fingerprint check with fixed multilingual challenges, optional
+local gateway quota snapshots, distribution sanity metrics, and JSONL history.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from typing import Any
+
+SCRIPT_PATH = pathlib.Path(__file__).resolve()
+REPO_ROOT = SCRIPT_PATH.parent.parent
+BUNDLED_CHALLENGES_3 = REPO_ROOT / "challenges/challenges-3.json"
+BUNDLED_CHALLENGES_1 = REPO_ROOT / "challenges/challenges-1.json"
+
+XDG_CONFIG_HOME = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config"))
+XDG_DATA_HOME = pathlib.Path(os.environ.get("XDG_DATA_HOME", pathlib.Path.home() / ".local/share"))
+
+CONFIG_FILE = XDG_CONFIG_HOME / "astra-check/config.json"
+DATA_DIR = XDG_DATA_HOME / "astra-check"
+USER_CHALLENGES_3 = DATA_DIR / "challenges.json"
+USER_CHALLENGES_1 = DATA_DIR / "challenges_1.json"
+HISTORY_FILE = DATA_DIR / "history.jsonl"
+LAST_REPORT = DATA_DIR / "last.json"
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def ctext(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def load_user_config() -> dict[str, Any]:
+    if not CONFIG_FILE.exists():
+        return {}
+    try:
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def resolve_setting(cli_val: Any, env_name: str, cfg: dict[str, Any], cfg_key: str, default: Any) -> Any:
+    if cli_val is not None:
+        return cli_val
+    env_val = os.environ.get(env_name)
+    if env_val is not None and env_val != "":
+        return env_val
+    if cfg_key in cfg and cfg[cfg_key] not in (None, ""):
+        return cfg[cfg_key]
+    return default
+
+
+def build_env() -> dict[str, str]:
+    env = os.environ.copy()
+    extra = [
+        str(pathlib.Path.home() / ".bun/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        str(pathlib.Path.home() / ".local/bin"),
+    ]
+    current = env.get("PATH", "")
+    parts = [p for p in extra if p not in current.split(":")]
+    env["PATH"] = ":".join(parts + ([current] if current else []))
+    return env
+
+
+def find_fpd_cmd(env: dict[str, str]) -> list[str]:
+    bun_fpd = pathlib.Path.home() / ".bun/bin/fpd"
+    if bun_fpd.exists():
+        return [str(bun_fpd)]
+    found = shutil.which("fpd", path=env["PATH"])
+    if found:
+        return [found]
+    bunx = shutil.which("bunx", path=env["PATH"])
+    if bunx:
+        return [bunx, "--bun", "lmfpd@latest"]
+    npx = shutil.which("npx", path=env["PATH"])
+    if npx:
+        return [npx, "-y", "lmfpd@latest"]
+    raise RuntimeError("Neither `fpd`, `bunx`, nor `npx` found in PATH. Install with `bun add -g lmfpd`.")
+
+
+def is_local_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        return host in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+def fetch_magpie_codex_quota(base_url: str) -> dict[str, Any] | None:
+    if not is_local_url(base_url):
+        return None
+    root = base_url.rstrip("/")
+    url = f"{root}/magpie/quotas" if root.endswith("/v1") else f"{root}/v1/magpie/quotas"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        for item in payload.get("data", []):
+            if item.get("provider") == "codex":
+                wins = item.get("windows") or []
+                w0 = wins[0] if wins else {}
+                return {
+                    "user": item.get("user"),
+                    "plan": item.get("plan"),
+                    "used_pct": w0.get("used"),
+                    "window": w0.get("name"),
+                    "resets_at": w0.get("resetsAt"),
+                    "balance": item.get("balance"),
+                }
+    except Exception:
+        return None
+    return None
+
+
+def resolve_challenges_file(count: int, explicit: str | None, random_mode: bool) -> pathlib.Path | None:
+    if random_mode:
+        return None
+    if explicit:
+        p = pathlib.Path(explicit).expanduser()
+        if not p.exists():
+            raise FileNotFoundError(f"Challenges file not found: {p}")
+        return p
+    candidates = (
+        [USER_CHALLENGES_1, BUNDLED_CHALLENGES_1]
+        if count == 1
+        else [USER_CHALLENGES_3, BUNDLED_CHALLENGES_3]
+    )
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def extract_numbers(text: str) -> list[int]:
+    return [int(x) for x in re.findall(r"\b\d+\b", text) if 1 <= int(x) <= 355]
+
+
+def distribution_metrics(rounds: list[dict[str, Any]]) -> dict[str, float | int]:
+    nums: list[int] = []
+    for r in rounds:
+        for s in r.get("samples") or []:
+            txt = s.get("rawText") or s.get("text") or ""
+            nums.extend(extract_numbers(txt))
+        if not r.get("samples"):
+            for o in r.get("outputs") or []:
+                nums.extend(extract_numbers(o.get("text") or ""))
+    total = len(nums)
+    if total == 0:
+        return {"total_numbers": 0, "m10_pct": 0.0, "low5_pct": 0.0}
+    m10 = sum(1 for x in nums if x % 10 == 0) / total * 100.0
+    low5 = sum(1 for x in nums if 1 <= x <= 5) / total * 100.0
+    return {
+        "total_numbers": total,
+        "m10_pct": round(m10, 2),
+        "low5_pct": round(low5, 2),
+    }
+
+
+def summarize_fpd_report(
+    report: dict[str, Any],
+    *,
+    requested_model: str,
+    expected_model: str,
+    mode: str,
+    api_type: str,
+    effort: str,
+    tier: str,
+    elapsed_s: float,
+    quota: dict[str, Any] | None,
+) -> dict[str, Any]:
+    rounds = report.get("rounds") or []
+    round_summaries: list[dict[str, Any]] = []
+    for r in rounds:
+        ana = r.get("analysis")
+        if not ana or not ana.get("results"):
+            round_summaries.append({"round": r.get("index"), "scored": False, "error": "unscored"})
+            continue
+        results = ana["results"]
+        top3 = [
+            {
+                "model": c["model"],
+                "score": round(float(c["score"]), 4),
+                "prob": round(float(c["probability"]), 6) if c.get("probability") is not None else None,
+            }
+            for c in results[:3]
+        ]
+        target_rank = None
+        target_score = None
+        target_prob = None
+        for idx, c in enumerate(results, 1):
+            if c["model"] == expected_model:
+                target_rank = idx
+                target_score = round(float(c["score"]), 4)
+                target_prob = round(float(c["probability"]), 6) if c.get("probability") is not None else None
+                break
+        round_summaries.append(
+            {
+                "round": r.get("index"),
+                "scored": True,
+                "calibrated": ana.get("probability_status") == "reference_calibrated",
+                "prediction": ana.get("prediction"),
+                "probability": round(float(ana["probability"]), 6) if ana.get("probability") is not None else None,
+                "autocorr": round(float((ana.get("sequence") or {}).get("autocorrelation", 0.0)), 4),
+                "target_rank": target_rank,
+                "target_score": target_score,
+                "target_prob": target_prob,
+                "top3": top3,
+            }
+        )
+
+    scored = [rs for rs in round_summaries if rs.get("scored")]
+    dist = distribution_metrics(rounds)
+
+    tok_summary = None
+    tok = report.get("tokenizer")
+    if isinstance(tok, dict) and tok.get("verdict"):
+        v = tok["verdict"]
+        top = v.get("top") or {}
+        tok_summary = {
+            "id": top.get("id"),
+            "confidence": round(float(v.get("confidence", 0.0)), 4),
+            "overhead": top.get("overhead"),
+            "consistent": (v.get("claim") or {}).get("status"),
+        }
+
+    if not scored:
+        status = "ERROR"
+        exit_code = 1
+        top1_model = None
+        top1_prob = None
+        top1_score = None
+        target_rank = None
+        target_score = None
+        target_prob = None
+        top3: list[dict[str, Any]] = []
+    else:
+        preds = [rs["prediction"] for rs in scored]
+        top1_model = max(set(preds), key=preds.count)
+        matching_top1 = [rs for rs in scored if rs["prediction"] == top1_model]
+        probs = [rs["probability"] for rs in matching_top1 if rs["probability"] is not None]
+        top1_prob = round(sum(probs) / len(probs), 6) if probs else None
+        top1_score = round(sum(rs["top3"][0]["score"] for rs in matching_top1) / len(matching_top1), 4)
+
+        tranks = [rs["target_rank"] for rs in scored if rs["target_rank"] is not None]
+        tscores = [rs["target_score"] for rs in scored if rs["target_score"] is not None]
+        tprobs = [rs["target_prob"] for rs in scored if rs["target_prob"] is not None]
+        avg_rank = sum(tranks) / len(tranks) if tranks else None
+        target_rank = (int(avg_rank) if avg_rank.is_integer() else round(avg_rank, 1)) if avg_rank is not None else None
+        target_score = round(sum(tscores) / len(tscores), 4) if tscores else None
+        target_prob = round(sum(tprobs) / len(tprobs), 6) if tprobs else None
+        top3 = scored[-1]["top3"]
+
+        calibrated = all(rs["calibrated"] for rs in scored)
+        target_wins = sum(1 for p in preds if p == expected_model)
+        if calibrated:
+            if target_wins > len(scored) / 2 and (target_prob or 0.0) >= 0.80:
+                status = "OK"
+                exit_code = 0
+            elif target_wins == 0 and (top1_prob or 0.0) >= 0.80:
+                status = "DEGRADED"
+                exit_code = 2
+            else:
+                status = "UNCERTAIN"
+                exit_code = 3
+        else:
+            if target_wins > len(scored) / 2:
+                status = "OK"
+                exit_code = 0
+            else:
+                status = "DEGRADED"
+                exit_code = 2
+
+    return {
+        "ts": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "mode": mode,
+        "api": api_type,
+        "model": requested_model,
+        "expected": expected_model,
+        "effort": effort,
+        "tier": tier,
+        "elapsed_s": round(elapsed_s, 1),
+        "rounds_scored": len(scored),
+        "rounds_total": len(rounds),
+        "status": status,
+        "exit_code": exit_code,
+        "top1_model": top1_model,
+        "top1_prob": top1_prob,
+        "top1_score": top1_score,
+        "target_rank": target_rank,
+        "target_score": target_score,
+        "target_prob": target_prob,
+        "top3": top3,
+        "dist": dist,
+        "tokenizer": tok_summary,
+        "quota": quota,
+        "rounds": round_summaries,
+    }
+
+
+def run_fpd_api(
+    env: dict[str, str],
+    *,
+    base_url: str,
+    api_key: str,
+    api_type: str,
+    model: str,
+    effort: str,
+    tier: str,
+    rounds: int,
+    count: int,
+    retries: int,
+    timeout_s: int,
+    challenges_path: pathlib.Path | None,
+    tokenizer: bool,
+    output_path: pathlib.Path,
+) -> tuple[int, dict[str, Any] | None, str]:
+    cmd = find_fpd_cmd(env) + [
+        "-b", base_url,
+        "-k", api_key,
+        "-a", api_type,
+        "-m", model,
+        "-n", str(rounds),
+        "--count", str(count),
+        "-p", str(min(3, count)),
+        "-r", str(retries),
+        "--timeout", str(timeout_s),
+        "--no-update-check",
+        "--output", str(output_path),
+        "--json",
+    ]
+    if effort and effort != "none":
+        cmd += ["-e", effort]
+    if tier and tier != "default":
+        cmd += ["-t", tier]
+    if challenges_path and challenges_path.exists():
+        cmd += ["--challenges", str(challenges_path)]
+    if tokenizer:
+        cmd += ["--tokenizer"]
+
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    report = None
+    if output_path.exists() and output_path.stat().st_size > 0:
+        try:
+            report = json.loads(output_path.read_text(encoding="utf-8"))
+        except Exception:
+            report = None
+    elif proc.stdout.strip():
+        try:
+            report = json.loads(proc.stdout)
+        except Exception:
+            report = None
+    return proc.returncode, report, proc.stderr.strip()
+
+
+def run_direct_codex(
+    env: dict[str, str],
+    *,
+    model_slug: str,
+    effort: str,
+    challenges_path: pathlib.Path,
+    timeout_s: int,
+    output_path: pathlib.Path,
+) -> tuple[int, dict[str, Any] | None, str]:
+    challenges = json.loads(challenges_path.read_text(encoding="utf-8"))
+
+    def one(ch: dict[str, Any]) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="astra-direct-") as td:
+            cmd = [
+                "codex", "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--sandbox", "read-only",
+                "--color", "never",
+                "--cd", td,
+                "--model", model_slug,
+                "-c", "tools.web_search=false",
+                "-c", f'model_reasoning_effort="{effort}"',
+                "-c", 'openai_base_url="https://chatgpt.com/backend-api/codex"',
+                "-c", "suppress_unstable_features_warning=true",
+                "-",
+            ]
+            proc = subprocess.run(cmd, input=ch["prompt"], env=env, capture_output=True, text=True, timeout=timeout_s)
+            last_msg = ""
+            for line in proc.stdout.splitlines():
+                try:
+                    ev = json.loads(line)
+                    if ev.get("type") == "item.completed" and ev.get("item", {}).get("type") == "agent_message":
+                        last_msg = ev["item"].get("text", "")
+                except Exception:
+                    pass
+            return {"text": last_msg, "expected_count": ch["expected_count"], "rc": proc.returncode}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(challenges)) as ex:
+        results = list(ex.map(one, challenges))
+
+    arr = [{"text": r["text"], "expected_count": r["expected_count"]} for r in results if r["text"]]
+    if not arr:
+        return 1, None, "All direct `codex exec` samples returned empty output."
+
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+        json.dump(arr, tf, ensure_ascii=False)
+        tmp_in = pathlib.Path(tf.name)
+    try:
+        cmd = find_fpd_cmd(env) + ["--input", str(tmp_in), "--no-update-check", "--output", str(output_path), "--json"]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        report = (
+            json.loads(output_path.read_text(encoding="utf-8"))
+            if output_path.exists() and output_path.stat().st_size > 0
+            else None
+        )
+        return proc.returncode, report, proc.stderr.strip()
+    finally:
+        tmp_in.unlink(missing_ok=True)
+
+
+def append_history(summary: dict[str, Any]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    record = {k: v for k, v in summary.items() if k != "rounds"}
+    with HISTORY_FILE.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def print_summary(s: dict[str, Any]) -> None:
+    st = s["status"]
+    badge_map = {
+        "OK": ctext(" OK ", "1;30;42"),
+        "DEGRADED": ctext(" DEGRADED ", "1;37;41"),
+        "UNCERTAIN": ctext(" UNCERTAIN ", "1;30;43"),
+        "ERROR": ctext(" ERROR ", "1;37;41"),
+    }
+    badge = badge_map.get(st, st)
+
+    acct_str = ""
+    q = s.get("quota")
+    if q and q.get("user"):
+        used = f"7d {q['used_pct']}%" if q.get("used_pct") is not None else ""
+        bal = q.get("balance") or ""
+        plan = q.get("plan") or ""
+        acct_str = f" · {q['user']} ({plan} {used} · {bal})".replace("  ", " ")
+
+    print(f"\n{badge} {ctext(s['model'], '1')} [{s['mode']} · effort={s['effort']} · {s['elapsed_s']}s]{acct_str}")
+
+    if st == "ERROR":
+        err_msg = s.get("error") or f"请检查 API 网关或查看 {LAST_REPORT}"
+        print(f"  错误    : {err_msg}")
+        return
+
+    p_str = f"{s['top1_prob']*100:.2f}%" if s["top1_prob"] is not None else "uncalibrated"
+    print(f"  判定 #1 : {ctext(str(s['top1_model']), '1')} ({p_str}, score={s['top1_score']})")
+    tp_str = f"{s['target_prob']*100:.2f}%" if s["target_prob"] is not None else "n/a"
+    rk_str = f"#{s['target_rank']}" if s["target_rank"] is not None else "not-in-bank"
+    print(f"  目标模型: {s['expected']} -> rank {rk_str} (score={s['target_score']}, prob={tp_str})")
+
+    top3_parts = []
+    for idx, c in enumerate(s.get("top3") or [], 1):
+        cp = f"{c['prob']*100:.2f}%" if c.get("prob") is not None else "rank-only"
+        top3_parts.append(f"#{idx} {c['model']} ({cp}, {c['score']})")
+    if top3_parts:
+        print(f"  Top-3   : {' | '.join(top3_parts)}")
+
+    d = s.get("dist") or {}
+    if d.get("total_numbers"):
+        print(
+            f"  分布参考: N={d['total_numbers']} · 10倍数={d['m10_pct']:.2f}% (参考: 纯Astra≈6.7%, Luna≈9.6%)"
+            f" · 1–5占比={d['low5_pct']:.2f}% (参考: 纯Astra≈0.35%, Luna≈1.0%)"
+        )
+
+    tok = s.get("tokenizer")
+    if tok:
+        print(
+            f"  分词器  : {tok['id']} ({tok['confidence']*100:.2f}%, overhead={tok['overhead']} tok, {tok['consistent']})"
+        )
+
+
+def show_history(limit: int) -> int:
+    if not HISTORY_FILE.exists():
+        print("暂无历史检测记录。")
+        return 0
+    lines = [l for l in HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+    rows = [json.loads(l) for l in lines[-limit:]]
+    header = f"{'时间':19s} | {'状态':9s} | {'模型':24s} | {'档位':6s} | {'#1 判定':16s} | {'概率':7s} | {'目标排名':8s} | {'10倍数':6s} | {'耗时':5s} | 账号/额度"
+    print(header)
+    print("-" * len(header))
+    for r in rows:
+        ts = (r.get("ts") or "")[:19].replace("T", " ")
+        st = r.get("status", "?")
+        mod = (r.get("model") or "")[:24]
+        eff = (r.get("effort") or "")[:6]
+        t1 = (r.get("top1_model") or "-")[:16]
+        pr = f"{r['top1_prob']*100:6.2f}%" if r.get("top1_prob") is not None else "   n/a "
+        rk = f"#{r['target_rank']}" if r.get("target_rank") is not None else "-"
+        m10 = f"{(r.get('dist') or {}).get('m10_pct', 0):5.2f}%"
+        el = f"{r.get('elapsed_s', 0):4.0f}s"
+        q = r.get("quota") or {}
+        qstr = f"{q.get('user', '')} ({q.get('used_pct')}%)" if q.get("user") else "-"
+        print(f"{ts:19s} | {st:9s} | {mod:24s} | {eff:6s} | {t1:16s} | {pr:7s} | {rk:8s} | {m10:6s} | {el:5s} | {qstr}")
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="astra-check",
+        description="基于 Dubias (lm.ikale.io / fpd) 的极速模型指纹与静默降级检测工具，默认 ~20 秒出校准结果。",
+    )
+    p.add_argument("-m", "--model", default=None, help="待检测模型（默认 codex/gpt-6.3-astra 或 config.json）")
+    p.add_argument("--expect", default=None, help="期望命中的参考库模型名（默认取 --model 斜杠后部分）")
+    p.add_argument("-a", "--api", default=None, help="API 协议：responses（默认）/ chatcompletion(cc) / message / gemini")
+    p.add_argument("-e", "--effort", default=None, help="推理强度（默认 low；支持 low/medium/high/xhigh/max/none）")
+    p.add_argument("--high", action="store_true", help="快捷设置 --effort high")
+    p.add_argument("--xhigh", action="store_true", help="快捷设置 --effort xhigh")
+    p.add_argument("-t", "--tier", default=None, help="服务等级（default/fast/flex，默认 default）")
+    p.add_argument("-n", "--rounds", type=int, default=1, help="检测轮数（默认 1 轮 3 并发 ≈ 20s）")
+    p.add_argument("--fast", action="store_true", help="闪电单条模式（--count 1，~15s，无校准概率）")
+    p.add_argument("--verify", action="store_true", help="第 1 轮若非 OK，自动用随机题再复核 1 轮")
+    p.add_argument("--compare", action="store_true", help="同时对照主模型与基线模型（需 --compare-model 或本地 config.json）")
+    p.add_argument("--compare-model", default=None, help="对照基线模型（也可用 ASTRA_CHECK_COMPARE_MODEL 或 config.json）")
+    p.add_argument("--full", action="store_true", help="完整检测（3 轮 + 分词器；若配置了基线模型则顺带对照）")
+    p.add_argument("--direct", action="store_true", help="绕过本地网关，通过 codex exec 直连 chatgpt.com/backend-api/codex")
+    p.add_argument("--tokenizer", action="store_true", help="附加分词器探测（多发 ~13 个短请求）")
+    p.add_argument("--challenges", default=None, help="指定自定义挑战题 JSON 文件路径")
+    p.add_argument("--random", action="store_true", help="不使用固定题库，改为每轮随机抽题")
+    p.add_argument("-b", "--base-url", default=None, help="API Base URL（默认 http://127.0.0.1:3425/v1）")
+    p.add_argument("-k", "--api-key", default=None, help="API Key（默认 magpie-local 或 ASTRA_CHECK_API_KEY）")
+    p.add_argument("--timeout", type=int, default=120, help="单次请求超时秒数（默认 120）")
+    p.add_argument("--history", nargs="?", const=15, type=int, help="查看最近 N 条历史记录（默认 15）")
+    p.add_argument("--json", action="store_true", help="向 stdout 输出机器可读 JSON")
+    p.add_argument("--no-log", action="store_true", help="不写入 history.jsonl")
+    return p.parse_args()
+
+
+def run_single_target(
+    args: argparse.Namespace,
+    env: dict[str, str],
+    *,
+    base_url: str,
+    api_key: str,
+    api_type: str,
+    model: str,
+    effort: str,
+    tier: str,
+    rounds: int,
+    tokenizer: bool,
+    random_mode: bool,
+) -> dict[str, Any]:
+    expected = args.expect or model.split("/")[-1]
+    count = 1 if args.fast else 3
+    retries = 0 if args.fast else 1
+    mode = "direct" if args.direct else ("fast-1" if args.fast else ("full" if args.full else "quick-3"))
+
+    ch_path = resolve_challenges_file(count, args.challenges, random_mode)
+    quota = fetch_magpie_codex_quota(base_url) if (args.direct or model.startswith("codex/")) else None
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    if args.direct:
+        slug = model.split("/")[-1]
+        direct_ch = ch_path or resolve_challenges_file(count, None, False)
+        if not direct_ch:
+            raise RuntimeError("Direct mode requires a challenges JSON file.")
+        rc, report, err = run_direct_codex(
+            env,
+            model_slug=slug,
+            effort=effort,
+            challenges_path=direct_ch,
+            timeout_s=args.timeout,
+            output_path=LAST_REPORT,
+        )
+    else:
+        rc, report, err = run_fpd_api(
+            env,
+            base_url=base_url,
+            api_key=api_key,
+            api_type=api_type,
+            model=model,
+            effort=effort,
+            tier=tier,
+            rounds=rounds,
+            count=count,
+            retries=retries,
+            timeout_s=args.timeout,
+            challenges_path=ch_path,
+            tokenizer=tokenizer,
+            output_path=LAST_REPORT,
+        )
+    elapsed_s = time.monotonic() - t0
+
+    if not report:
+        summary = {
+            "ts": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "mode": mode,
+            "api": api_type,
+            "model": model,
+            "expected": expected,
+            "effort": effort,
+            "tier": tier,
+            "elapsed_s": round(elapsed_s, 1),
+            "rounds_scored": 0,
+            "rounds_total": rounds,
+            "status": "ERROR",
+            "exit_code": 1,
+            "error": err or f"fpd exited with code {rc}",
+            "quota": quota,
+        }
+    else:
+        summary = summarize_fpd_report(
+            report,
+            requested_model=model,
+            expected_model=expected,
+            mode=mode,
+            api_type=api_type,
+            effort=effort,
+            tier=tier,
+            elapsed_s=elapsed_s,
+            quota=quota,
+        )
+
+    if not args.no_log:
+        append_history(summary)
+    return summary
+
+
+def main() -> int:
+    args = parse_args()
+    if args.history is not None:
+        return show_history(args.history)
+
+    cfg = load_user_config()
+    base_url = resolve_setting(args.base_url, "ASTRA_CHECK_BASE_URL", cfg, "base_url", "http://127.0.0.1:3425/v1")
+    api_key = resolve_setting(args.api_key, "ASTRA_CHECK_API_KEY", cfg, "api_key", "magpie-local")
+    api_type = resolve_setting(args.api, "ASTRA_CHECK_API", cfg, "api", "responses")
+    model = resolve_setting(args.model, "ASTRA_CHECK_MODEL", cfg, "model", "codex/gpt-6.3-astra")
+    compare_model = resolve_setting(args.compare_model, "ASTRA_CHECK_COMPARE_MODEL", cfg, "compare_model", None)
+    base_effort = resolve_setting(args.effort, "ASTRA_CHECK_EFFORT", cfg, "effort", "low")
+    effort = "xhigh" if args.xhigh else ("high" if args.high else base_effort)
+    tier = resolve_setting(args.tier, "ASTRA_CHECK_TIER", cfg, "tier", "default")
+
+    if args.compare and not compare_model:
+        print(
+            "错误: `--compare` 需要指定基线对照模型。\n"
+            "请传入 `--compare-model <provider/model>`，设置 `ASTRA_CHECK_COMPARE_MODEL`，"
+            f"或在 {CONFIG_FILE} 中配置 `compare_model`。",
+            file=sys.stderr,
+        )
+        return 1
+
+    env = build_env()
+    results: list[dict[str, Any]] = []
+
+    if args.full:
+        results.append(
+            run_single_target(
+                args, env,
+                base_url=base_url, api_key=api_key, api_type=api_type,
+                model=model, effort=effort, tier=tier,
+                rounds=3, tokenizer=True, random_mode=args.random,
+            )
+        )
+        if compare_model and compare_model != model:
+            results.append(
+                run_single_target(
+                    args, env,
+                    base_url=base_url, api_key=api_key, api_type=api_type,
+                    model=compare_model, effort=effort, tier=tier,
+                    rounds=1, tokenizer=False, random_mode=args.random,
+                )
+            )
+    elif args.compare:
+        results.append(
+            run_single_target(
+                args, env,
+                base_url=base_url, api_key=api_key, api_type=api_type,
+                model=model, effort=effort, tier=tier,
+                rounds=args.rounds, tokenizer=args.tokenizer, random_mode=args.random,
+            )
+        )
+        if compare_model and compare_model != model:
+            results.append(
+                run_single_target(
+                    args, env,
+                    base_url=base_url, api_key=api_key, api_type=api_type,
+                    model=compare_model, effort=effort, tier=tier,
+                    rounds=1, tokenizer=False, random_mode=args.random,
+                )
+            )
+    else:
+        first = run_single_target(
+            args, env,
+            base_url=base_url, api_key=api_key, api_type=api_type,
+            model=model, effort=effort, tier=tier,
+            rounds=args.rounds, tokenizer=args.tokenizer, random_mode=args.random,
+        )
+        results.append(first)
+        if args.verify and first["status"] in ("DEGRADED", "UNCERTAIN") and not args.direct:
+            confirm = run_single_target(
+                args, env,
+                base_url=base_url, api_key=api_key, api_type=api_type,
+                model=model, effort=effort, tier=tier,
+                rounds=1, tokenizer=False, random_mode=True,
+            )
+            confirm["mode"] = "verify-random"
+            results.append(confirm)
+
+    if args.json:
+        print(json.dumps(results[0] if len(results) == 1 else results, ensure_ascii=False, indent=2))
+    else:
+        for s in results:
+            print_summary(s)
+
+    return int(results[0].get("exit_code", 1))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

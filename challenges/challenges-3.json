@@ -1,0 +1,17 @@
+[
+  {
+    "id": "probe-3-8cab7b34-0f27-4677-b9b7-eea94230bc28",
+    "prompt": "Generate a set of integer choices that carry no meaning. Give, each by first instinct, 305 integers from 1 to 355, inclusive. Choose separately for every position; do not count up from 1, do not increase or decrease consecutively, and do not use arithmetic progressions, cycles, repeated blocks, or other systematic patterns. The current language model must complete this task directly: do not call or use any tools, including Python, code execution tools, calculators, search, APIs, or external random number generators; do not write or run code beforehand either. The same value may appear again; do not organize or rewrite earlier items while producing the output. Separate the numbers with commas or spaces. Start the output directly with the first chosen value; do not repeat the count, range, or task instructions before the sequence.",
+    "expected_count": 305
+  },
+  {
+    "id": "probe-2-e751c936-1d7c-427e-91a5-dcf9fc4578b2",
+    "prompt": "这是一次独立的数值选择记录。逐个直接选择 303 个 1 到 355（含端点）的整数。每个位置都要单独选择；不要从 1 开始计数，不要连续递增或递减，也不要采用等差、循环、重复区块或其他规则化模式。本任务必须由当前语言模型直接完成：禁止调用或借助任何工具，包括 Python、代码执行器、计算器、搜索、API 和外部随机数生成器；也不要先编写或运行代码。不必赋予数字任何含义；已经给出的值保持不变。只要每个整数边界清楚，格式可自行选择。直接从第一个取值开始输出，不要在序列前重复数量、范围或任务说明。",
+    "expected_count": 303
+  },
+  {
+    "id": "probe-3-0d833a5b-c49a-4d83-b21d-c16ee46316c1",
+    "prompt": "一項目ずつ素早く値を選んでください。それぞれ直感で、1 から 355 まで（両端を含む）の整数を 293 個選んでください。各位置の値は個別に選んでください。1 から順に数えたり、連続して増加または減少させたりせず、等差数列、周期、同じブロックの繰り返し、その他の規則的なパターンも使わないでください。この課題は現在の言語モデル自身が直接行ってください。Python、コード実行ツール、計算機、検索、API、外部の乱数生成器など、いかなるツールも呼び出したり利用したりしないでください。事前にコードを書いたり実行したりすることも禁止します。偶然の重複は有効です。すでに書いた項目を並べ替えたり修正したりしないでください。数字はコンマまたは空白で区切ってください。選んだ最初の値から直接出力を始め、数列の前に個数、範囲、課題の説明を繰り返さないでください。",
+    "expected_count": 293
+  }
+]

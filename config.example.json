@@ -1,0 +1,9 @@
+{
+  "base_url": "http://127.0.0.1:3425/v1",
+  "api_key": "magpie-local",
+  "api": "responses",
+  "model": "codex/gpt-6.3-astra",
+  "compare_model": "",
+  "effort": "low",
+  "tier": "default"
+}

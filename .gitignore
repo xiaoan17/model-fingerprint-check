@@ -1,0 +1,21 @@
+# OS & editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local runtime state & secrets (never commit)
+config.json
+.env
+.env.*
+history.jsonl
+last.json
+*.log
+*.tmp
